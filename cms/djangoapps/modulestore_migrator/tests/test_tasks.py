@@ -1913,3 +1913,84 @@ class TestMigrateFromModulestore(ModuleStoreTestCase):
 
         # The first task should not be cancelled since it's from a different user
         self.assertNotEqual(status1.state, UserTaskStatus.CANCELED)
+
+    def test_staging_purpose_length_with_pk(self):
+        """
+        Test that CONTENT_STAGING_PURPOSE_TEMPLATE formatted with a source pk integer
+        always fits within the StagedContent.purpose max_length of 64 characters.
+
+        The purpose field on StagedContent has max_length=64. Using a legacy content
+        key string (e.g. 'library-v1:Org+LongName+...') would exceed this limit for
+        libraries with long keys. Using the integer pk guarantees the value is short.
+        """
+        from cms.djangoapps.modulestore_migrator.constants import CONTENT_STAGING_PURPOSE_TEMPLATE
+
+        STAGED_CONTENT_PURPOSE_MAX_LENGTH = 64
+
+        # Test with a range of pk values including very large ones
+        for pk in [1, 100, 999999, 2 ** 31 - 1]:
+            purpose = CONTENT_STAGING_PURPOSE_TEMPLATE.format(source_key=pk)
+            self.assertLessEqual(
+                len(purpose),
+                STAGED_CONTENT_PURPOSE_MAX_LENGTH,
+                msg=(
+                    f"purpose='{purpose}' (len={len(purpose)}) exceeds "
+                    f"StagedContent.purpose max_length={STAGED_CONTENT_PURPOSE_MAX_LENGTH} "
+                    f"for source pk={pk}"
+                ),
+            )
+
+    def test_bulk_migrate_library_with_long_key_does_not_overflow_purpose_field(self):
+        """
+        Test that bulk_migrate_from_modulestore does not raise a database field
+        overflow error when the source library key is longer than 42 characters.
+
+        The old code used the legacy content key to populate StagedContent.purpose,
+        which has max_length=64. Libraries with long opaque keys (e.g. keys over 42
+        chars after the 'modulestore_migrator(' prefix and ')' suffix are subtracted)
+        would cause a DataError. The fix uses the integer source pk instead.
+
+        The task is expected to fail at the content loading step (because this test
+        environment has no real modulestore content), NOT at the staging purpose
+        assignment step.
+        """
+        # Construct a library key whose string representation is deliberately long
+        # enough to overflow the old purpose template: max key length is 42 chars,
+        # so we build a key that is clearly longer.
+        long_org = "AVeryLongOrganizationName"
+        long_library = "AVeryLongLegacyLibraryIdentifier"
+        long_library_key = LibraryLocator(org=long_org, library=long_library)
+
+        # Verify the key itself exceeds the old safe limit (42 chars)
+        self.assertGreater(len(str(long_library_key)), 42)
+
+        source = ModulestoreSource.objects.create(key=long_library_key)
+
+        task = bulk_migrate_from_modulestore.apply_async(
+            kwargs={
+                "user_id": self.user.id,
+                "sources_pks": [source.id],
+                "target_library_key": str(self.lib_key),
+                "target_collection_pks": [None],
+                "repeat_handling_strategy": RepeatHandlingStrategy.Skip.value,
+                "preserve_url_slugs": True,
+                "composition_level": CompositionLevel.Unit.value,
+                "forward_source_to_target": False,
+            }
+        )
+
+        status = UserTaskStatus.objects.get(task_id=task.id)
+
+        # The task must fail at the LOADING step (no real modulestore content),
+        # not at the staging step due to a purpose field overflow.
+        self.assertEqual(status.state, UserTaskStatus.FAILED)
+        fail_message = self._get_task_status_fail_message(status)
+        self.assertIn(
+            "Failed to load source item",
+            fail_message,
+            msg=(
+                f"Expected failure at the loading step but got: {fail_message!r}. "
+                "A database field overflow at the staging step would indicate the "
+                "purpose is still being set from the legacy key string."
+            ),
+        )
